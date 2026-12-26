@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Aegris Mailbox Login</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <main class="container">
+    <div class="card login-card">
+      <div class="brand" style="margin-bottom:14px"><span class="brand-dot"></span>Aegris Mailbox</div>
+      {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for category, msg in messages %}
+          <div class="flash {{ category }}">{{ msg }}</div>
+        {% endfor %}
+      {% endwith %}
+      <form method="post" action="{{ url_for('login') }}">
+        <input type="hidden" name="next" value="{{ next_url or '' }}" />
+        <div style="margin-bottom: 12px;">
+          <label for="username">Username or Email</label>
+          <input id="username" name="username" type="text" autocomplete="username" required />
+        </div>
+        <div style="margin-bottom: 16px;">
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required />
+        </div>
+        <button class="btn btn-cyan" type="submit" style="width:100%;">Sign In</button>
+      </form>
+    </div>
+  </main>
+</body>
+</html>

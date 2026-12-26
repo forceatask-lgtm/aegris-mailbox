@@ -1,0 +1,671 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>My Mailbox</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <!-- Slide-out Navigation Sidebar -->
+  <div class="drawer-backdrop" id="backdrop"></div>
+  <aside class="drawer" id="drawer">
+    <div class="drawer-head">
+      <strong>My Mailbox</strong>
+      <button class="icon-btn" type="button" id="closeDrawer">&times;</button>
+    </div>
+    <nav class="drawer-nav">
+      <a class="drawer-link {% if tab == 'assigned' %}active{% endif %}" href="{{ url_for('inbox', tab='assigned') }}">
+        Assigned <span class="count">{{ assigned_count }}</span>
+      </a>
+      <a class="drawer-link {% if tab == 'used' %}active{% endif %}" href="{{ url_for('inbox', tab='used') }}">
+        Used <span class="count">{{ used_count }}</span>
+      </a>
+      <a class="drawer-link {% if tab == 'all' %}active{% endif %}" href="{{ url_for('inbox', tab='all') }}">
+        All <span class="count">{{ all_cards|length }}</span>
+      </a>
+      <div class="drawer-sep"></div>
+      <div class="drawer-stats">
+        <span>Outlook Pool Free</span><strong>{{ pool_avail_count }}</strong>
+      </div>
+      <div class="drawer-stats">
+        <span>Gmail Pool Free</span><strong>{{ gmail_avail_count }}</strong>
+      </div>
+      <div class="drawer-sep"></div>
+      <a class="drawer-link" href="https://inboxorbit.email/app" target="_blank" rel="noopener">Open InboxOrbit</a>
+      <a class="drawer-link" href="{{ STORE_URL }}" target="_blank" rel="noopener">Open Store</a>
+      <a class="drawer-link danger" href="{{ url_for('logout') }}">Logout ({{ account['username'] }})</a>
+    </nav>
+    {% if all_cards %}
+      <div class="drawer-sub">Quick Jump</div>
+      <div class="drawer-list">
+        {% for c in all_cards[:20] %}
+          <a class="drawer-item" href="#box-{{ c['source'] }}-{{ c['id'] }}">
+            <span class="mini-dot {{ c['kind'] }}"></span>
+            <span class="truncate">{{ c['address'] }}</span>
+          </a>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </aside>
+
+  <!-- Top Navbar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="icon-btn" type="button" id="openDrawer" aria-label="Open menu">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+        </svg>
+      </button>
+      <span class="brand-title">My Mailbox</span>
+    </div>
+    <div class="topbar-right">
+      <span class="access-pill {% if rem_seconds is none %}ok{% elif rem_seconds <= 300 %}danger{% else %}warn{% endif %}" id="accessTimer">
+        {{ format_remaining(account['expires_at']) }}
+      </span>
+      <a class="btn-outline btn-sm" href="{{ STORE_URL }}">Store</a>
+      <a class="btn-outline btn-sm" href="{{ url_for('logout') }}">Logout</a>
+    </div>
+  </header>
+
+  <main class="wrap">
+    {% with messages_flash = get_flashed_messages(with_categories=true) %}
+      {% for category, msg in messages_flash %}
+        <div class="alert {{ category }}">{{ msg }}</div>
+      {% endfor %}
+    {% endwith %}
+
+    <!-- Main Action Header -->
+    <section class="page-head">
+      <div>
+        <h1>My Mailbox</h1>
+        <p class="subtitle">You have {{ assigned_count }} email{{ '' if assigned_count == 1 else 's' }} assigned</p>
+      </div>
+      <div class="head-actions">
+        <button class="btn-outline" type="button" id="openSearchModal">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/>
+          </svg>
+          Search
+        </button>
+        <button class="btn-primary" type="button" id="openPlatformModal">Get New Email</button>
+        <form method="post" action="{{ url_for('get_gmail') }}">
+          <button class="btn-outline" type="submit">Get Gmail</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Assigned Mailbox Cards -->
+    {% if cards %}
+      {% for c in cards %}
+        {% set pmeta = platform_meta(c['platform']) %}
+        <article class="mail-card" id="box-{{ c['source'] }}-{{ c['id'] }}"
+                 data-source="{{ c['source'] }}"
+                 data-id="{{ c['id'] }}"
+                 data-kind="{{ c['kind'] }}"
+                 data-status="{{ c['status'] }}"
+                 data-address="{{ c['address'] }}"
+                 data-platform="{{ c['platform'] or ('Gmail' if c['kind'] == 'gmail' else 'Other') }}"
+                 data-rem="{{ c['rem_seconds'] if c['rem_seconds'] is not none else '' }}">
+          <div class="card-top">
+            <div class="addr-row">
+              {% if c['kind'] == 'gmail' %}
+                <span class="kind-badge gmail">Gmail</span>
+              {% else %}
+                <span class="plat-pill" style="--plat-color: {{ pmeta['color'] }}">
+                  <span class="plat-dot">{{ pmeta['short'] }}</span>
+                  {{ c['platform'] or ('Outlook' if c['kind'] in ('outlook', 'hotmail') else 'Temp Mail') }}
+                </span>
+              {% endif %}
+              {% if c['status'] == 'assigned' %}
+                <span class="status-badge assigned">ASSIGNED</span>
+              {% elif c['status'] == 'used' %}
+                <span class="status-badge used">USED</span>
+              {% endif %}
+              <span class="addr-text">{{ c['address'] }}</span>
+              <button class="copy-icon" type="button" data-copy="{{ c['address'] }}" title="Copy address" aria-label="Copy address">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+              </button>
+            </div>
+
+            <div class="card-controls">
+              {% if c['status'] == 'assigned' %}
+                <span class="autorelease-text" data-timer-label>
+                  {% if c['rem_seconds'] is not none %}
+                    Auto-release in {{ (c['rem_seconds'] // 60) }}m
+                  {% endif %}
+                </span>
+                <form method="post" action="{{ url_for('box_action', source=c['source'], box_id=c['id']) }}">
+                  <input type="hidden" name="action" value="extend" />
+                  <button class="btn-outline btn-sm" type="submit">+20 min</button>
+                </form>
+                <button class="btn-outline btn-sm" type="button"
+                        data-open-complete
+                        data-action-url="{{ url_for('box_action', source=c['source'], box_id=c['id']) }}"
+                        data-email="{{ c['address'] }}"
+                        data-platform="{{ c['platform'] or ('Gmail' if c['kind'] == 'gmail' else 'Other') }}">
+                  Mark as Used
+                </button>
+              {% endif %}
+              <form method="post" action="{{ url_for('box_action', source=c['source'], box_id=c['id']) }}">
+                <input type="hidden" name="action" value="release" />
+                <button class="btn-outline btn-sm btn-release" type="submit">Release</button>
+              </form>
+            </div>
+          </div>
+
+          <div class="card-body" data-msg-area>
+            <div class="waiting-box">
+              <div class="spinner"></div>
+              <div class="waiting-title">
+                {% if c['kind'] == 'gmail' %}Connecting to Gmail...{% else %}Waiting for a verification email...{% endif %}
+              </div>
+              <div class="waiting-sub">
+                Trigger the code from {{ c['platform'] or 'the service' }} now &mdash; it will appear here automatically within a few seconds.
+              </div>
+              <button class="btn-outline btn-sm" type="button" data-refresh-btn>
+                &#8635; Get new code
+              </button>
+            </div>
+          </div>
+          {% if c['task_notes'] %}
+            <div class="card-note">Note: {{ c['task_notes'] }}</div>
+          {% endif %}
+        </article>
+      {% endfor %}
+    {% else %}
+      <section class="mail-card empty-card">
+        <div class="waiting-title">No {{ tab }} emails yet</div>
+        <div class="waiting-sub">Click <strong>Get New Email</strong> to pick a platform (Instagram, Facebook, Twitter / X, etc.) and receive live verification codes, or <strong>Get Gmail</strong> to pull from your Gmail pool.</div>
+      </section>
+    {% endif %}
+
+    <!-- Daily Usage Bar -->
+    <section class="usage-card">
+      <div class="usage-top">
+        <strong>Daily Usage</strong>
+        <span class="usage-count">{{ daily_used }} / {{ daily_limit }}</span>
+      </div>
+      <div class="usage-track">
+        <div class="usage-fill" style="width: {{ usage_pct }}%"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Get New Email Platform Picker Modal -->
+  <div class="modal-backdrop" id="platformModal" aria-hidden="true">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2>Get New Email</h2>
+          <p class="modal-sub">What platform is this for?</p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="platformModal">&times;</button>
+      </div>
+      <form method="post" action="{{ url_for('get_email') }}" id="platformForm">
+        <input type="hidden" name="platform" id="selectedPlatformInput" value="Instagram" />
+        <div class="plat-section-label">Your Favourites</div>
+        <div class="plat-grid" id="favGrid"></div>
+        <div class="plat-section-label">All Platforms</div>
+        <div class="plat-grid" id="allGrid"></div>
+        <p class="plat-tip">Tap the &#9733; star to pin your favourite platforms to the top.</p>
+        <div class="modal-actions">
+          <button class="btn-outline" type="button" data-close-modal="platformModal">Cancel</button>
+          <button class="btn-primary" type="submit">Get Email</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Search Emails Modal -->
+  <div class="modal-backdrop" id="searchModal" aria-hidden="true">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <div>
+          <h2>Search Emails</h2>
+          <p class="modal-sub">Search any email in the system &mdash; including ones you released or marked used &mdash; and open its inbox.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="searchModal">&times;</button>
+      </div>
+      <div class="search-modal-bar">
+        <input class="search-modal-input" id="globalSearchInput" type="text" placeholder="Type email address, platform, or note..." autocomplete="off" />
+      </div>
+      <div class="search-results" id="globalSearchResults">
+        <div class="search-empty">Start typing to search all emails...</div>
+      </div>
+      <div class="search-inbox-preview" id="searchInboxPreview" hidden>
+        <div class="preview-head">
+          <strong id="previewEmailTitle"></strong>
+          <button class="btn-outline btn-sm" type="button" id="closePreviewBtn">Back to results</button>
+        </div>
+        <div id="searchPreviewBody"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Complete Task Modal (Mark as Used) -->
+  <div class="modal-backdrop" id="completeModal" aria-hidden="true">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2>Complete Task</h2>
+          <p class="modal-sub" id="completeMeta"></p>
+        </div>
+        <button class="icon-btn" type="button" data-close-modal="completeModal">&times;</button>
+      </div>
+      <form method="post" id="completeForm">
+        <input type="hidden" name="action" value="used" />
+        <label class="form-label" for="taskNotesInput">Task notes (optional)</label>
+        <textarea class="form-textarea" id="taskNotesInput" name="task_notes" rows="3"
+                  placeholder="e.g. Created account, verified with phone code, profile set up"></textarea>
+        <div class="modal-actions">
+          <button class="btn-outline" type="button" data-close-modal="completeModal">Cancel</button>
+          <button class="btn-danger" type="submit">Complete &amp; Release</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    (function () {
+      const PLATFORMS = {{ platforms | tojson }};
+      const FAV_KEY = "aegris_fav_platforms_v1";
+
+      // Drawer
+      const drawer = document.getElementById("drawer");
+      const backdrop = document.getElementById("backdrop");
+      function toggleDrawer(open) {
+        drawer.classList.toggle("open", open);
+        backdrop.classList.toggle("open", open);
+      }
+      document.getElementById("openDrawer")?.addEventListener("click", () => toggleDrawer(true));
+      document.getElementById("closeDrawer")?.addEventListener("click", () => toggleDrawer(false));
+      backdrop?.addEventListener("click", () => toggleDrawer(false));
+
+      // Modals
+      function openModal(id) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.classList.add("open");
+        el.setAttribute("aria-hidden", "false");
+      }
+      function closeModal(id) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.classList.remove("open");
+        el.setAttribute("aria-hidden", "true");
+      }
+      document.addEventListener("click", (e) => {
+        const c = e.target.closest("[data-close-modal]");
+        if (c) closeModal(c.getAttribute("data-close-modal"));
+        if (e.target.classList.contains("modal-backdrop")) closeModal(e.target.id);
+      });
+
+      // Toast & Copy (turns icon into green checkmark)
+      const toast = document.getElementById("toast");
+      let tmr = null;
+      function showToast(txt) {
+        toast.textContent = txt;
+        toast.classList.add("show");
+        clearTimeout(tmr);
+        tmr = setTimeout(() => toast.classList.remove("show"), 1700);
+      }
+
+      document.addEventListener("click", async (e) => {
+        const b = e.target.closest("[data-copy]");
+        if (!b) return;
+        const val = b.getAttribute("data-copy");
+        try { await navigator.clipboard.writeText(val); }
+        catch (_) {
+          const t = document.createElement("textarea");
+          t.value = val; document.body.appendChild(t); t.select();
+          document.execCommand("copy"); document.body.removeChild(t);
+        }
+        b.classList.add("copied");
+        setTimeout(() => b.classList.remove("copied"), 1500);
+        showToast("Copied: " + val);
+      });
+
+      // Platform Picker Modal + localStorage Favourites
+      function loadFavs() {
+        try {
+          const saved = JSON.parse(localStorage.getItem(FAV_KEY) || "null");
+          if (Array.isArray(saved)) return new Set(saved);
+        } catch (_) {}
+        return new Set(PLATFORMS.filter(p => p.default_fav).map(p => p.id));
+      }
+      function saveFavs(set) {
+        try { localStorage.setItem(FAV_KEY, JSON.stringify(Array.from(set))); } catch (_) {}
+      }
+
+      let favs = loadFavs();
+      let selectedPlatform = "Instagram";
+      const selectedInput = document.getElementById("selectedPlatformInput");
+      const favGrid = document.getElementById("favGrid");
+      const allGrid = document.getElementById("allGrid");
+
+      function renderPlatformGrids() {
+        favGrid.textContent = "";
+        allGrid.textContent = "";
+        for (const p of PLATFORMS) {
+          const isFav = favs.has(p.id);
+          const card = document.createElement("div");
+          card.className = "plat-option" + (selectedPlatform === p.name ? " selected" : "");
+          card.setAttribute("role", "button");
+          card.tabIndex = 0;
+
+          const badge = document.createElement("span");
+          badge.className = "plat-badge-ico";
+          badge.style.background = p.color;
+          badge.textContent = p.short;
+
+          const lbl = document.createElement("span");
+          lbl.className = "plat-opt-name";
+          lbl.textContent = p.name;
+
+          const star = document.createElement("button");
+          star.type = "button";
+          star.className = "star-btn" + (isFav ? " pinned" : "");
+          star.title = isFav ? "Unpin favourite" : "Pin to favourites";
+          star.textContent = isFav ? "★" : "☆";
+          star.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (favs.has(p.id)) favs.delete(p.id); else favs.add(p.id);
+            saveFavs(favs);
+            renderPlatformGrids();
+          });
+
+          card.addEventListener("click", () => {
+            selectedPlatform = p.name;
+            selectedInput.value = p.name;
+            renderPlatformGrids();
+          });
+
+          card.append(badge, lbl, star);
+          (isFav ? favGrid : allGrid).appendChild(card);
+        }
+        if (!favGrid.children.length) {
+          const hint = document.createElement("div");
+          hint.className = "muted-sm";
+          hint.textContent = "No pinned favourites yet — tap ☆ below.";
+          favGrid.appendChild(hint);
+        }
+      }
+
+      document.getElementById("openPlatformModal")?.addEventListener("click", () => {
+        renderPlatformGrids();
+        openModal("platformModal");
+      });
+
+      // Complete Task Modal (Mark as Used)
+      document.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-open-complete]");
+        if (!btn) return;
+        document.getElementById("completeForm").action = btn.getAttribute("data-action-url");
+        document.getElementById("completeMeta").textContent =
+          `${btn.getAttribute("data-platform")} · ${btn.getAttribute("data-email")}`;
+        document.getElementById("taskNotesInput").value = "";
+        openModal("completeModal");
+      });
+
+      // User account access countdown
+      let acctRem = {{ rem_seconds if rem_seconds is not none else 'null' }};
+      const acctBadge = document.getElementById("accessTimer");
+      if (acctRem !== null && acctBadge) {
+        setInterval(() => {
+          acctRem = Math.max(0, acctRem - 1);
+          if (acctRem <= 0) { window.location.href = "{{ url_for('login') }}"; return; }
+          const h = Math.floor(acctRem / 3600);
+          const m = Math.floor((acctRem % 3600) / 60);
+          const s = acctRem % 60;
+          acctBadge.textContent = h > 0 ? `${h}h ${m}m left` : `${m}m ${s}s left`;
+        }, 1000);
+      }
+
+      // Render Helpers (Giant spaced VERIFICATION CODE + expandable MESSAGES list)
+      function spacedCode(code) {
+        return String(code || "").split("").join(" ");
+      }
+
+      function renderWaiting(area, kind) {
+        area.textContent = "";
+        const box = document.createElement("div"); box.className = "waiting-box";
+        const sp = document.createElement("div"); sp.className = "spinner";
+        const t = document.createElement("div"); t.className = "waiting-title";
+        t.textContent = kind === "gmail" ? "Connecting to Gmail..." : "Waiting for a verification email...";
+        const sub = document.createElement("div"); sub.className = "waiting-sub";
+        sub.textContent = "Trigger it from the service now — a code or verification link will appear here automatically within a few seconds.";
+        const btn = document.createElement("button"); btn.className = "btn-outline btn-sm"; btn.type = "button";
+        btn.setAttribute("data-refresh-btn", ""); btn.textContent = "↻ Get new code";
+        box.append(sp, t, sub, btn);
+        area.appendChild(box);
+      }
+
+      function renderMessages(area, msgs, mode) {
+        area.textContent = "";
+        const otpMsg = msgs.find(m => m.code) || null;
+
+        if (otpMsg) {
+          const hero = document.createElement("div"); hero.className = "code-hero";
+          const lbl = document.createElement("div"); lbl.className = "code-label"; lbl.textContent = "VERIFICATION CODE";
+
+          const row = document.createElement("div"); row.className = "code-digits-row";
+          const digits = document.createElement("span"); digits.className = "code-digits"; digits.textContent = spacedCode(otpMsg.code);
+          const cp = document.createElement("button"); cp.type = "button"; cp.className = "code-copy-btn";
+          cp.setAttribute("data-copy", otpMsg.code); cp.title = "Copy code";
+          cp.innerHTML = '<svg class="ico-copy" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="ico-check" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+          row.append(digits, cp);
+
+          const src = document.createElement("div"); src.className = "code-source";
+          src.textContent = `From ${otpMsg.from || "sender"}${otpMsg.ago ? " · " + otpMsg.ago : ""}`;
+
+          const subjLine = document.createElement("div"); subjLine.className = "code-subject";
+          subjLine.textContent = otpMsg.subject || "";
+
+          const refresh = document.createElement("button"); refresh.className = "btn-outline btn-sm"; refresh.type = "button";
+          refresh.setAttribute("data-refresh-btn", ""); refresh.textContent = "↻ Get new code";
+
+          hero.append(lbl, row, src, subjLine, refresh);
+          area.appendChild(hero);
+        } else {
+          const top = document.createElement("div"); top.className = "msg-toolbar";
+          const lbl = document.createElement("span"); lbl.className = "subtitle";
+          lbl.textContent = `${msgs.length} message${msgs.length === 1 ? "" : "s"} (${mode})`;
+          const btn = document.createElement("button"); btn.className = "btn-outline btn-sm"; btn.type = "button";
+          btn.setAttribute("data-refresh-btn", ""); btn.textContent = "↻ Get new code";
+          top.append(lbl, btn);
+          area.appendChild(top);
+        }
+
+        // Expandable MESSAGES list
+        const section = document.createElement("div"); section.className = "messages-wrap";
+        const mHead = document.createElement("div"); mHead.className = "messages-head";
+        mHead.textContent = `MESSAGES ${msgs.length}`;
+        section.appendChild(mHead);
+
+        for (const m of msgs) {
+          const item = document.createElement("div"); item.className = "msg-row";
+          const bar = document.createElement("div"); bar.className = "msg-row-bar";
+
+          const left = document.createElement("div"); left.className = "msg-row-left";
+          const subj = document.createElement("div"); subj.className = "msg-row-subj"; subj.textContent = m.subject || "(No Subject)";
+          const meta = document.createElement("div"); meta.className = "msg-meta"; meta.textContent = m.from || "";
+          left.append(subj, meta);
+
+          const right = document.createElement("div"); right.className = "msg-row-right";
+          if (m.code) {
+            const cb = document.createElement("button");
+            cb.className = "otp-green-badge"; cb.type = "button";
+            cb.setAttribute("data-copy", m.code);
+            cb.textContent = m.code;
+            right.appendChild(cb);
+          }
+          if (m.ago || m.date) {
+            const ag = document.createElement("span"); ag.className = "msg-ago"; ag.textContent = m.ago || m.date;
+            right.appendChild(ag);
+          }
+          const tog = document.createElement("button"); tog.type = "button"; tog.className = "open-toggle";
+          tog.textContent = "Open ⌄";
+          right.appendChild(tog);
+
+          const detail = document.createElement("div"); detail.className = "msg-detail"; detail.hidden = true;
+          if (m.link) {
+            const lnk = document.createElement("a");
+            lnk.className = "verify-link";
+            lnk.href = m.link; lnk.target = "_blank"; lnk.rel = "noopener noreferrer";
+            lnk.textContent = "Open verification link →";
+            detail.appendChild(lnk);
+          }
+          if (m.preview) {
+            const pre = document.createElement("pre"); pre.className = "msg-body"; pre.textContent = m.preview;
+            detail.appendChild(pre);
+          } else {
+            const empty = document.createElement("div"); empty.className = "muted-sm"; empty.textContent = "No text preview available.";
+            detail.appendChild(empty);
+          }
+
+          tog.addEventListener("click", () => {
+            detail.hidden = !detail.hidden;
+            tog.textContent = detail.hidden ? "Open ⌄" : "Hide ⌃";
+          });
+
+          bar.append(left, right);
+          item.append(bar, detail);
+          section.appendChild(item);
+        }
+        area.appendChild(section);
+      }
+
+      async function pollCard(card) {
+        const src = card.getAttribute("data-source");
+        const id = card.getAttribute("data-id");
+        const kind = card.getAttribute("data-kind");
+        const area = card.querySelector("[data-msg-area]");
+        if (!area) return;
+        try {
+          const r = await fetch(`/api/box/${src}/${id}/messages`);
+          const d = await r.json();
+          if (d.error) {
+            area.textContent = "";
+            const err = document.createElement("div"); err.className = "alert error"; err.textContent = d.error;
+            const btn = document.createElement("button"); btn.className = "btn-outline btn-sm"; btn.type = "button";
+            btn.setAttribute("data-refresh-btn", ""); btn.textContent = "↻ Retry";
+            area.append(err, btn);
+            return;
+          }
+          if (d.messages && d.messages.length) {
+            renderMessages(area, d.messages, d.mode || "live");
+          } else {
+            renderWaiting(area, kind);
+          }
+        } catch (_) {}
+      }
+
+      document.querySelectorAll(".mail-card[data-id]").forEach((card) => {
+        card.addEventListener("click", (e) => {
+          if (e.target.closest("[data-refresh-btn]")) pollCard(card);
+        });
+        const rawRem = card.getAttribute("data-rem");
+        const lbl = card.querySelector("[data-timer-label]");
+        if (rawRem !== "" && lbl) {
+          let sec = parseInt(rawRem, 10);
+          setInterval(() => {
+            sec = Math.max(0, sec - 1);
+            const m = Math.ceil(sec / 60);
+            lbl.textContent = sec <= 0 ? "Releasing..." : `Auto-release in ${m}m`;
+          }, 1000);
+        }
+        pollCard(card);
+        if (card.getAttribute("data-status") === "assigned") {
+          setInterval(() => pollCard(card), 8000);
+        }
+      });
+
+      // Global Search Emails Modal
+      const searchInput = document.getElementById("globalSearchInput");
+      const searchResults = document.getElementById("globalSearchResults");
+      const searchPreview = document.getElementById("searchInboxPreview");
+      const searchPreviewBody = document.getElementById("searchPreviewBody");
+      const previewEmailTitle = document.getElementById("previewEmailTitle");
+
+      async function runGlobalSearch() {
+        const q = (searchInput.value || "").trim();
+        searchPreview.hidden = true;
+        searchResults.hidden = false;
+        searchResults.textContent = "Searching...";
+        try {
+          const r = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+          const d = await r.json();
+          const list = d.results || [];
+          searchResults.textContent = "";
+          if (!list.length) {
+            const em = document.createElement("div"); em.className = "search-empty"; em.textContent = "No matching emails found.";
+            searchResults.appendChild(em);
+            return;
+          }
+          for (const item of list) {
+            const row = document.createElement("div"); row.className = "search-row";
+            const info = document.createElement("div");
+            const addr = document.createElement("strong"); addr.className = "mono-sm"; addr.textContent = item.address;
+            const meta = document.createElement("div"); meta.className = "muted-sm";
+            meta.textContent = `${item.kind.toUpperCase()}${item.platform ? " · " + item.platform : ""}${item.task_notes ? " · " + item.task_notes : ""}`;
+            info.append(addr, meta);
+
+            const right = document.createElement("div"); right.className = "search-row-right";
+            const st = document.createElement("span");
+            st.className = `status-badge ${item.status === "assigned" ? "assigned" : item.status === "used" ? "used" : "avail"}`;
+            st.textContent = item.status.toUpperCase();
+            const openBtn = document.createElement("button"); openBtn.type = "button"; openBtn.className = "btn-outline btn-sm";
+            openBtn.textContent = "Open Inbox";
+            openBtn.addEventListener("click", async () => {
+              searchResults.hidden = true;
+              searchPreview.hidden = false;
+              previewEmailTitle.textContent = item.address;
+              searchPreviewBody.textContent = "Loading messages...";
+              try {
+                const mr = await fetch(`/api/box/${item.source}/${item.id}/messages`);
+                const md = await mr.json();
+                if (md.error) {
+                  searchPreviewBody.textContent = "";
+                  const eDiv = document.createElement("div"); eDiv.className = "alert error"; eDiv.textContent = md.error;
+                  searchPreviewBody.appendChild(eDiv);
+                } else if (md.messages && md.messages.length) {
+                  renderMessages(searchPreviewBody, md.messages, md.mode || "live");
+                } else {
+                  renderWaiting(searchPreviewBody, item.kind);
+                }
+              } catch (err) {
+                searchPreviewBody.textContent = "Failed to load inbox.";
+              }
+            });
+            right.append(st, openBtn);
+            row.append(info, right);
+            searchResults.appendChild(row);
+          }
+        } catch (_) {
+          searchResults.textContent = "Search failed.";
+        }
+      }
+
+      let searchDebounce = null;
+      searchInput?.addEventListener("input", () => {
+        clearTimeout(searchDebounce);
+        searchDebounce = setTimeout(runGlobalSearch, 250);
+      });
+      document.getElementById("closePreviewBtn")?.addEventListener("click", () => {
+        searchPreview.hidden = true;
+        searchResults.hidden = false;
+      });
+      document.getElementById("openSearchModal")?.addEventListener("click", () => {
+        openModal("searchModal");
+        searchInput.focus();
+        runGlobalSearch();
+      });
+    })();
+  </script>
+</body>
+</html>
