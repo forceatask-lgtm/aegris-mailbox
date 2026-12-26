@@ -18,6 +18,7 @@ from flask import (
     jsonify,
     redirect,
     render_template,
+    send_from_directory,
     request,
     session,
     url_for,
@@ -39,9 +40,16 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 app = Flask(
     __name__,
-    template_folder=os.path.join(BASE_DIR, "templates"),
-    static_folder=os.path.join(BASE_DIR, "static"),
+    template_folder=BASE_DIR,
+    static_folder=None,
 )
+
+
+@app.route("/static/<path:filename>", endpoint="static")
+def safe_static(filename):
+    if filename != "style.css":
+        return Response("Not found", status=404)
+    return send_from_directory(BASE_DIR, "style.css")
 app.secret_key = (
     os.environ.get("MAILBOX_SECRET_KEY")
     or os.environ.get("SECRET_KEY")
