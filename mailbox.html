@@ -32,6 +32,7 @@
         <span>Gmail Pool Free</span><strong>{{ gmail_avail_count }}</strong>
       </div>
       <div class="drawer-sep"></div>
+      <a class="drawer-link" href="{{ url_for('my_accounts') }}" style="font-weight:700;color:#059669">+ Add My Accounts (Auth Code)</a>
       <a class="drawer-link" href="https://inboxorbit.email/app" target="_blank" rel="noopener">Open InboxOrbit</a>
       <a class="drawer-link" href="{{ STORE_URL }}" target="_blank" rel="noopener">Open Store</a>
       <a class="drawer-link danger" href="{{ url_for('logout') }}">Logout ({{ account['username'] }})</a>

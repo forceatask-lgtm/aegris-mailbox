@@ -1,8 +1,11 @@
 import email
+import html
 import imaplib
 import os
 import re
 import secrets
+import socket
+import ssl
 import string
 from datetime import timedelta
 from email.header import decode_header
@@ -23,7 +26,7 @@ from flask import (
     session,
     url_for,
 )
-from werkzeug.security import check_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from db import (
     compute_expires_at,
@@ -97,29 +100,49 @@ init_db()
 
 OTP_REGEX = re.compile(r"\b(\d{4,8})\b")
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
+IGNORE_YEARS = {"2023", "2024", "2025", "2026", "2027", "2028", "2029", "2030"}
+
+
+def strip_html_to_text(raw_html):
+    if not raw_html:
+        return ""
+    s = re.sub(r"<!--.*?-->", " ", raw_html, flags=re.DOTALL)
+    s = re.sub(r"<(style|script|head)[^>]*>.*?</\1>", " ", s, flags=re.DOTALL | re.IGNORECASE)
+    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.IGNORECASE)
+    s = re.sub(r"</(p|div|tr|li|h[1-6])>", "\n", s, flags=re.IGNORECASE)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = html.unescape(s)
+    s = re.sub(r"[ \t\r\f\v]+", " ", s)
+    s = re.sub(r"\n\s*\n+", "\n\n", s)
+    return s.strip()
 
 
 def extract_code(subject="", body=""):
     text = f"{subject or ''} {body or ''}"
-    # Prefer 6-digit codes near OTP keywords first
-    near = re.search(
-        r"(?:code|otp|pin|verify|verification|security|password|passcode)[^0-9]{0,24}(\d{4,8})\b",
-        text,
-        re.IGNORECASE,
-    )
-    if near:
-        return near.group(1)
-    m = OTP_REGEX.search(text)
-    return m.group(1) if m else None
+    # 1) Exact 6-digit code right next to 'is your' / 'adalah' / OTP keywords
+    for pat in (
+        r"\b(\d{6})\s+(?:is your|adalah)",
+        r"(?:code|otp|pin|kode|verify|verification|security|passcode)[^0-9]{0,28}(\d{6,8})\b",
+        r"(?:code|otp|pin|kode|passcode)\s*(?:is|:)?\s*(\d{4,5})\b",
+    ):
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            val = m.group(1)
+            if val not in IGNORE_YEARS:
+                return val
+    # 2) Any standalone 6-digit code (standard for Instagram, Facebook, X, Microsoft, Google)
+    for m in re.finditer(r"\b(\d{6})\b", text):
+        return m.group(1)
+    # Do NOT fall back to random 4-digit footer/template numbers like 1035 or 2026
+    return None
 
 
 def extract_link(body=""):
     if not body:
         return None
-    for m in URL_REGEX.findall(body):
+    for m in URL_REGEX.findall(html.unescape(body)):
         low = m.lower()
         if any(k in low for k in ("verify", "confirm", "activate", "token", "code", "login", "auth")):
-            return m
+            return m.rstrip(").,;")
     return None
 
 
@@ -459,27 +482,49 @@ def fetch_graph(token, limit=10):
     return out
 
 
-def extract_imap_preview(msg, max_len=800):
+def extract_imap_content(msg, max_len=1500):
+    """Returns (preview_text, full_text_for_otp, raw_for_links) with clean HTML stripping."""
+    plain_parts = []
+    html_parts = []
     try:
         if msg.is_multipart():
             for part in msg.walk():
-                if part.get_content_type() == "text/plain" and "attachment" not in str(
-                    part.get("Content-Disposition") or ""
-                ):
-                    payload = part.get_payload(decode=True)
-                    if payload:
-                        return payload.decode(
-                            part.get_content_charset() or "utf-8", errors="ignore"
-                        ).strip()[:max_len]
+                disp = str(part.get("Content-Disposition") or "")
+                if "attachment" in disp.lower():
+                    continue
+                ctype = part.get_content_type()
+                payload = part.get_payload(decode=True)
+                if not payload:
+                    continue
+                decoded = payload.decode(part.get_content_charset() or "utf-8", errors="ignore")
+                if ctype == "text/plain":
+                    plain_parts.append(decoded.strip())
+                elif ctype == "text/html":
+                    html_parts.append(decoded)
         else:
+            ctype = msg.get_content_type()
             payload = msg.get_payload(decode=True)
             if payload:
-                return payload.decode(
-                    msg.get_content_charset() or "utf-8", errors="ignore"
-                ).strip()[:max_len]
+                decoded = payload.decode(msg.get_content_charset() or "utf-8", errors="ignore")
+                if ctype == "text/html" or "<html" in decoded.lower() or "<!doctype" in decoded.lower():
+                    html_parts.append(decoded)
+                else:
+                    plain_parts.append(decoded.strip())
     except Exception:
         pass
-    return ""
+
+    plain_full = "\n".join(plain_parts).strip()
+    html_raw = "\n".join(html_parts)
+    html_clean = strip_html_to_text(html_raw)
+
+    # Prefer plain text if readable; otherwise clean stripped HTML (never dump raw HTML!)
+    if plain_full and "<html" not in plain_full.lower() and "<!doctype" not in plain_full.lower():
+        best_full = plain_full
+    else:
+        best_full = html_clean or strip_html_to_text(plain_full)
+
+    raw_for_links = html_raw or plain_full
+    return best_full[:max_len], best_full, raw_for_links
 
 
 def decode_mime_header(value):
@@ -491,8 +536,27 @@ def decode_mime_header(value):
     return "".join(out) or "(No Subject)"
 
 
+class _IMAP4_SSL_IPv4(imaplib.IMAP4_SSL):
+    def _create_socket(self, timeout):
+        infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        last_err = None
+        for af, socktype, proto, _, sa in infos:
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                sock.settimeout(timeout if timeout is not None else 15)
+                sock.connect(sa)
+                return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+            except OSError as exc:
+                last_err = exc
+                if sock:
+                    sock.close()
+        raise last_err or OSError("Could not resolve IPv4 address for IMAP host")
+
+
 def fetch_imap_messages(host, addr, token_or_pw, use_oauth=True, limit=10):
-    conn = imaplib.IMAP4_SSL(host, 993)
+    ctx = ssl.create_default_context()
+    conn = _IMAP4_SSL_IPv4(host, 993, ssl_context=ctx, timeout=15)
     try:
         if use_oauth:
             auth_str = f"user={addr}\x01auth=Bearer {token_or_pw}\x01\x01"
@@ -511,7 +575,7 @@ def fetch_imap_messages(host, addr, token_or_pw, use_oauth=True, limit=10):
             subj = decode_mime_header(msg.get("Subject"))
             sender = decode_mime_header(msg.get("From", ""))
             raw_date = msg.get("Date", "")
-            preview = extract_imap_preview(msg)
+            preview, full_text, raw_for_links = extract_imap_content(msg)
             out.append(
                 {
                     "subject": subj,
@@ -519,8 +583,8 @@ def fetch_imap_messages(host, addr, token_or_pw, use_oauth=True, limit=10):
                     "date": raw_date,
                     "ago": format_relative_time(raw_date),
                     "preview": preview,
-                    "code": extract_code(subj, preview),
-                    "link": extract_link(preview),
+                    "code": extract_code(subj, full_text),
+                    "link": extract_link(raw_for_links),
                 }
             )
         return out
@@ -931,8 +995,18 @@ def api_box_messages(source, box_id):
         if kind == "gmail":
             if not row["password"]:
                 return jsonify({"error": "No Gmail App Password configured for this account.", "messages": []}), 400
-            msgs = fetch_imap_messages("imap.gmail.com", row["email"], row["password"], use_oauth=False)
+            host = (row["imap_host"] if "imap_host" in row.keys() and row["imap_host"] else "imap.gmail.com").strip()
+            msgs = fetch_imap_messages(host, row["email"], row["password"], use_oauth=False)
             return jsonify({"mode": "gmail-imap", "messages": msgs})
+
+        if kind == "custom":
+            host = (row["imap_host"] if "imap_host" in row.keys() and row["imap_host"] else "").strip()
+            if not host and "@" in (row["email"] or ""):
+                host = "mail." + row["email"].split("@")[-1].strip()
+            if not host or not row["password"]:
+                return jsonify({"error": "Custom IMAP host or password missing for this account.", "messages": []}), 400
+            msgs = fetch_imap_messages(host, row["email"], row["password"], use_oauth=False)
+            return jsonify({"mode": "custom-imap", "messages": msgs})
 
         # Outlook / Hotmail dual-mode OAuth2 (Graph 443 -> IMAP XOAUTH2 993)
         if not row["client_id"] or not row["refresh_token"]:
@@ -944,14 +1018,415 @@ def api_box_messages(source, box_id):
             msgs = fetch_imap_messages("outlook.office365.com", row["email"], token, use_oauth=True)
         return jsonify({"mode": mode, "messages": msgs})
     except OSError as exc:
-        if getattr(exc, "errno", None) == 101 or "Network is unreachable" in str(exc):
-            return jsonify({
-                "error": "This host blocks outbound IMAP port 993 (Namecheap shared hosting restriction). Deploy mailbox_web on a VPS, Render, or Railway (using the included Procfile/Dockerfile) so Thunderbird Outlook tokens and Gmail App Passwords read smoothly over port 993.",
-                "messages": []
-            }), 502
-        return jsonify({"error": str(exc), "messages": []}), 502
+        return jsonify({
+            "error": f"Network/IMAP error ({type(exc).__name__}): {exc}",
+            "messages": []
+        }), 502
     except Exception as exc:
         return jsonify({"error": str(exc), "messages": []}), 502
+
+
+
+# ---------------- BUILT-IN ADMIN PANEL (/admin) ----------------
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def get_admin_creds():
+    user = (os.environ.get("ADMIN_USER") or os.environ.get("ADMIN_USERNAME") or "admin").strip()
+    pw = os.environ.get("ADMIN_PASS") or os.environ.get("ADMIN_PASSWORD") or ""
+    return user, pw
+
+
+def admin_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not session.get("is_admin"):
+            return redirect(url_for("admin_login"))
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def parse_outlook_line(line):
+    parts = [p.strip() for p in line.strip().split("|") if p.strip() != ""]
+    if len(parts) < 3:
+        return None
+    addr = parts[0]
+    if "@" not in addr:
+        return None
+    password = ""
+    client_id = ""
+    refresh_token = ""
+    if len(parts) >= 4:
+        password = parts[1]
+        if UUID_RE.match(parts[3]):
+            refresh_token, client_id = parts[2], parts[3]
+        elif UUID_RE.match(parts[2]):
+            client_id, refresh_token = parts[2], parts[3]
+        else:
+            refresh_token, client_id = parts[2], parts[3]
+    else:
+        if UUID_RE.match(parts[1]):
+            client_id, refresh_token = parts[1], parts[2]
+        elif UUID_RE.match(parts[2]):
+            refresh_token, client_id = parts[1], parts[2]
+        else:
+            client_id, refresh_token = parts[1], parts[2]
+    if not client_id or not refresh_token:
+        return None
+    return addr, password, client_id, refresh_token
+
+
+@app.route("/admin/login", methods=["GET", "POST"])
+def admin_login():
+    admin_user, admin_pw = get_admin_creds()
+    if request.method == "POST":
+        if not admin_pw:
+            flash("Set ADMIN_PASS (or ADMIN_PASSWORD) in Railway Variables first to unlock the Admin Panel.", "error")
+            return render_template("admin_login.html")
+        u = (request.form.get("username") or "").strip()
+        p = request.form.get("password") or ""
+        if secrets.compare_digest(u, admin_user) and secrets.compare_digest(p, admin_pw):
+            session["is_admin"] = True
+            return redirect(url_for("admin_dashboard"))
+        flash("Invalid admin username or password.", "error")
+    return render_template("admin_login.html")
+
+
+@app.route("/admin/logout")
+def admin_logout():
+    session.pop("is_admin", None)
+    return redirect(url_for("admin_login"))
+
+
+@app.route("/admin")
+@admin_required
+def admin_dashboard():
+    pstatus = (request.args.get("status") or "all").strip().lower()
+    if pstatus not in ("all", "available", "assigned", "used"):
+        pstatus = "all"
+    with db_conn() as conn:
+        release_expired_assignments(conn)
+        users = conn.execute("SELECT * FROM mail_users ORDER BY id DESC").fetchall()
+        stats = {
+            "users": len(users),
+            "available": conn.execute("SELECT COUNT(*) FROM email_pool WHERE status = 'available'").fetchone()[0],
+            "assigned": conn.execute("SELECT COUNT(*) FROM email_pool WHERE status = 'assigned'").fetchone()[0],
+            "used": conn.execute("SELECT COUNT(*) FROM email_pool WHERE status = 'used'").fetchone()[0],
+        }
+        if pstatus == "all":
+            pool = conn.execute("SELECT * FROM email_pool ORDER BY id DESC LIMIT 200").fetchall()
+        else:
+            pool = conn.execute("SELECT * FROM email_pool WHERE status = ? ORDER BY id DESC LIMIT 200", (pstatus,)).fetchall()
+    return render_template("admin.html", users=users, pool=pool, stats=stats, pstatus=pstatus)
+
+
+@app.route("/admin/users/add", methods=["POST"])
+@admin_required
+def admin_add_user():
+    user_id = (request.form.get("user_id") or "").strip()
+    pw = request.form.get("password") or ""
+    mins = int(request.form.get("access_minutes") or 0)
+    daily_limit = max(1, int(request.form.get("daily_limit") or 400))
+    if not user_id or not pw:
+        flash("Username and password are required.", "error")
+        return redirect(url_for("admin_dashboard"))
+    exp = compute_expires_at(mins) if mins > 0 else None
+    try:
+        with db_conn() as conn:
+            conn.execute(
+                """INSERT INTO mail_users (user_id, password_hash, is_active, expires_at, daily_limit)
+                   VALUES (?, ?, 1, ?, ?)""",
+                (user_id, generate_password_hash(pw), exp, daily_limit),
+            )
+        flash(f"Created user: {user_id}", "success")
+    except Exception as exc:
+        flash(f"Could not create user: {exc}", "error")
+    return redirect(url_for("admin_dashboard"))
+
+
+@app.route("/admin/users/<int:uid>/action", methods=["POST"])
+@admin_required
+def admin_user_action(uid):
+    action = (request.form.get("action") or "").strip().lower()
+    with db_conn() as conn:
+        row = conn.execute("SELECT * FROM mail_users WHERE id = ?", (uid,)).fetchone()
+        if not row:
+            flash("User not found.", "error")
+            return redirect(url_for("admin_dashboard"))
+        if action == "toggle":
+            new_val = 0 if (row["is_active"] if row["is_active"] is not None else 1) else 1
+            conn.execute("UPDATE mail_users SET is_active = ? WHERE id = ?", (new_val, uid))
+            flash(f"Updated status for {row['user_id']}.", "success")
+        elif action == "extend24h":
+            cur = parse_iso_utc(row["expires_at"])
+            base_dt = cur if (cur and cur > utc_now()) else utc_now()
+            new_exp = (base_dt + timedelta(hours=24)).replace(microsecond=0).isoformat()
+            conn.execute("UPDATE mail_users SET expires_at = ? WHERE id = ?", (new_exp, uid))
+            flash(f"Extended {row['user_id']} by +24h.", "success")
+        elif action == "delete":
+            conn.execute("DELETE FROM mail_users WHERE id = ?", (uid,))
+            flash(f"Deleted user {row['user_id']}.", "success")
+    return redirect(url_for("admin_dashboard"))
+
+
+@app.route("/admin/pool/import", methods=["POST"])
+@admin_required
+def admin_import_pool():
+    kind = (request.form.get("kind") or "outlook").strip().lower()
+    if kind not in ("outlook", "gmail"):
+        kind = "outlook"
+    raw_lines = (request.form.get("lines") or "").splitlines()
+    added = 0
+    updated = 0
+    skipped = 0
+    with db_conn() as conn:
+        for line in raw_lines:
+            s = line.strip()
+            if not s:
+                continue
+            if kind == "gmail":
+                parts = [p.strip() for p in s.split("|")]
+                if len(parts) < 2 or "@" not in parts[0] or not parts[1]:
+                    skipped += 1
+                    continue
+                addr, app_pw = parts[0], parts[1]
+                existing = conn.execute("SELECT id FROM email_pool WHERE LOWER(email) = LOWER(?)", (addr,)).fetchone()
+                if existing:
+                    conn.execute("UPDATE email_pool SET kind='gmail', password=? WHERE id=?", (app_pw, existing["id"]))
+                    updated += 1
+                else:
+                    conn.execute(
+                        "INSERT INTO email_pool (kind, email, password, status) VALUES ('gmail', ?, ?, 'available')",
+                        (addr, app_pw),
+                    )
+                    added += 1
+            else:
+                parsed = parse_outlook_line(s)
+                if not parsed:
+                    skipped += 1
+                    continue
+                addr, pw, cid, rtok = parsed
+                existing = conn.execute("SELECT id FROM email_pool WHERE LOWER(email) = LOWER(?)", (addr,)).fetchone()
+                if existing:
+                    conn.execute(
+                        "UPDATE email_pool SET kind='outlook', password=?, client_id=?, refresh_token=? WHERE id=?",
+                        (pw, cid, rtok, existing["id"]),
+                    )
+                    updated += 1
+                else:
+                    conn.execute(
+                        """INSERT INTO email_pool (kind, email, password, client_id, refresh_token, status)
+                           VALUES ('outlook', ?, ?, ?, ?, 'available')""",
+                        (addr, pw, cid, rtok),
+                    )
+                    added += 1
+    flash(f"Import complete: {added} added, {updated} updated, {skipped} skipped.", "success")
+    return redirect(url_for("admin_dashboard"))
+
+
+@app.route("/admin/pool/<int:pid>/action", methods=["POST"])
+@admin_required
+def admin_pool_action(pid):
+    action = (request.form.get("action") or "").strip().lower()
+    with db_conn() as conn:
+        if action == "reset":
+            conn.execute(
+                """UPDATE email_pool
+                   SET status = 'available', assigned_to = NULL, assigned_source = NULL, expires_at = NULL, platform = ''
+                   WHERE id = ?""",
+                (pid,),
+            )
+            flash("Reset email back to available.", "success")
+        elif action == "delete":
+            conn.execute("DELETE FROM email_pool WHERE id = ?", (pid,))
+            flash("Deleted pool email.", "success")
+    return redirect(url_for("admin_dashboard"))
+
+
+
+
+# ---------------- USER SELF-UPLOAD (BY AUTHENTICATION CODE) ----------------
+@app.route("/my-accounts", methods=["GET", "POST"])
+@login_required
+def my_accounts():
+    with db_conn() as conn:
+        acc = load_active_account(conn)
+        if not acc:
+            return redirect(url_for("login"))
+        uid = acc["id"]
+        source = session.get("auth_source", "mail_users")
+        can_upload = bool(acc["can_upload_accounts"]) if ("can_upload_accounts" in acc.keys() and source == "mail_users") else False
+        global_code = (os.environ.get("USER_UPLOAD_CODE") or "").strip()
+
+        if request.method == "POST":
+            action = (request.form.get("action") or "import").strip().lower()
+            if action == "unlock":
+                entered = (request.form.get("auth_code") or "").strip()
+                user_code = (acc["upload_auth_code"] or "").strip() if ("upload_auth_code" in acc.keys() and source == "mail_users") else ""
+                valid = (
+                    (user_code and entered and secrets.compare_digest(entered, user_code))
+                    or (global_code and entered and secrets.compare_digest(entered, global_code))
+                )
+                if valid:
+                    if source == "mail_users":
+                        conn.execute("UPDATE mail_users SET can_upload_accounts = 1 WHERE id = ?", (uid,))
+                    session["upload_unlocked"] = True
+                    flash("Authentication code verified! You can now add your own accounts.", "success")
+                else:
+                    flash("Invalid authentication code. Ask the admin for your code.", "error")
+                return redirect(url_for("my_accounts"))
+
+            if not (can_upload or session.get("upload_unlocked")):
+                flash("Enter your authentication code first to unlock uploads.", "error")
+                return redirect(url_for("my_accounts"))
+
+            kind = (request.form.get("kind") or "gmail").strip().lower()
+            raw = (request.form.get("lines") or "").strip()
+            default_host = (request.form.get("imap_host") or "").strip()
+            if not raw:
+                flash("Paste at least one account line.", "error")
+                return redirect(url_for("my_accounts"))
+
+            added = 0
+            skipped = 0
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = [p.strip() for p in line.split("|")]
+                email_addr, pw, cid, rt, imap_host = "", "", "", "", default_host
+                imap_port = 993
+                row_kind = kind
+                if kind == "gmail":
+                    if len(parts) < 2:
+                        skipped += 1
+                        continue
+                    email_addr, pw = parts[0], parts[1]
+                    imap_host = "imap.gmail.com"
+                elif kind == "custom":
+                    if len(parts) < 2:
+                        skipped += 1
+                        continue
+                    email_addr, pw = parts[0], parts[1]
+                    if len(parts) >= 3 and parts[2]:
+                        imap_host = parts[2]
+                    if len(parts) >= 4 and parts[3].isdigit():
+                        imap_port = int(parts[3])
+                    if not imap_host and "@" in email_addr:
+                        imap_host = "mail." + email_addr.split("@")[-1]
+                else:
+                    parsed = parse_outlook_line(line)
+                    if not parsed:
+                        skipped += 1
+                        continue
+                    row_kind, email_addr, pw, cid, rt = parsed
+                try:
+                    conn.execute(
+                        """INSERT INTO email_pool
+                           (kind, email, password, client_id, refresh_token, status,
+                            assigned_to, assigned_source, owner_uid, imap_host, imap_port)
+                           VALUES (?, ?, ?, ?, ?, 'assigned', ?, ?, ?, ?, ?)""",
+                        (row_kind, email_addr, pw, cid, rt, uid, source, uid, imap_host, imap_port),
+                    )
+                    added += 1
+                except sqlite3.IntegrityError:
+                    skipped += 1
+            flash(f"Added {added} private account(s), skipped {skipped} (duplicate or missing password).", "success")
+            return redirect(url_for("my_accounts"))
+
+        unlocked = can_upload or bool(session.get("upload_unlocked"))
+        my_boxes = conn.execute(
+            """SELECT id, kind, email, imap_host, status, platform, created_at
+               FROM email_pool
+               WHERE owner_uid = ?
+               ORDER BY id DESC LIMIT 200""",
+            (uid,),
+        ).fetchall()
+    return render_template("my_accounts.html", account=acc, unlocked=unlocked, my_boxes=my_boxes)
+
+
+@app.route("/my-accounts/<int:pid>/delete", methods=["POST"])
+@login_required
+def my_accounts_delete(pid):
+    with db_conn() as conn:
+        acc = load_active_account(conn)
+        if acc:
+            conn.execute("DELETE FROM email_pool WHERE id = ? AND owner_uid = ?", (pid, acc["id"]))
+    flash("Removed account.", "success")
+    return redirect(url_for("my_accounts"))
+
+
+@app.route("/admin/users/<int:uid>/permissions", methods=["POST"])
+@admin_required
+def admin_user_permissions(uid):
+    plan_type = (request.form.get("plan_type") or "silver").strip().lower()
+    can_upload = 1 if request.form.get("can_upload_accounts") == "1" else 0
+    auth_code = (request.form.get("upload_auth_code") or "").strip()
+    if can_upload and not auth_code:
+        auth_code = "AEG-" + secrets.token_hex(3).upper()
+    with db_conn() as conn:
+        conn.execute(
+            """UPDATE mail_users
+               SET plan_type = ?, can_upload_accounts = ?, upload_auth_code = ?
+               WHERE id = ?""",
+            (plan_type, can_upload, auth_code, uid),
+        )
+    flash("Updated user plan & upload auth code.", "success")
+    return redirect(url_for("admin_dashboard"))
+
+
+@app.route("/admin/sync-remote", methods=["POST"])
+@admin_required
+def admin_sync_remote():
+    sync_url = (request.form.get("sync_url") or os.environ.get("ADMIN_SYNC_URL") or "").strip()
+    sync_token = (request.form.get("sync_token") or os.environ.get("SYNC_TOKEN") or "").strip()
+    if not sync_url or not sync_token:
+        flash("Provide both Sync URL (https://admin.teamaegris.online/api/sync/mailbox-users) and SYNC_TOKEN.", "error")
+        return redirect(url_for("admin_dashboard"))
+    try:
+        r = requests.get(sync_url, params={"token": sync_token}, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+        users = data.get("users") or []
+        synced = 0
+        with db_conn() as conn:
+            for u in users:
+                ex = conn.execute("SELECT id FROM mail_users WHERE LOWER(user_id) = LOWER(?)", (u["user_id"],)).fetchone()
+                if ex:
+                    conn.execute(
+                        """UPDATE mail_users
+                           SET password_hash=?, email=?, client_id=?, refresh_token=?, note=?,
+                               is_active=?, expires_at=?, daily_limit=?, plan_type=?,
+                               can_upload_accounts=?, upload_auth_code=?
+                           WHERE id=?""",
+                        (
+                            u.get("password_hash", ""), u.get("email", ""), u.get("client_id", ""),
+                            u.get("refresh_token", ""), u.get("note", ""), int(u.get("is_active", 1)),
+                            u.get("expires_at"), int(u.get("daily_limit", 400)),
+                            u.get("plan_type", "silver"), int(u.get("can_upload_accounts", 0)),
+                            u.get("upload_auth_code", ""), ex["id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO mail_users
+                           (user_id, password_hash, email, client_id, refresh_token, note,
+                            is_active, expires_at, daily_limit, plan_type,
+                            can_upload_accounts, upload_auth_code)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            u["user_id"], u.get("password_hash", ""), u.get("email", ""),
+                            u.get("client_id", ""), u.get("refresh_token", ""), u.get("note", ""),
+                            int(u.get("is_active", 1)), u.get("expires_at"), int(u.get("daily_limit", 400)),
+                            u.get("plan_type", "silver"), int(u.get("can_upload_accounts", 0)),
+                            u.get("upload_auth_code", ""),
+                        ),
+                    )
+                synced += 1
+        flash(f"Synced {synced} user(s) from admin.teamaegris.online!", "success")
+    except Exception as exc:
+        flash(f"Sync failed: {exc}", "error")
+    return redirect(url_for("admin_dashboard"))
 
 
 @app.route("/healthz")

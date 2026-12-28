@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Add My Accounts &middot; Aegris Mailbox</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar" style="display:flex;align-items:center;justify-content:space-between;padding:12px 18px;border-bottom:1px solid #e2e8f0;background:#fff;position:sticky;top:0;z-index:20">
+    <strong style="font-size:1.05rem">Add My Accounts (Auth Code)</strong>
+    <div style="display:flex;gap:8px">
+      <a class="btn" href="{{ url_for('inbox') }}">&larr; Back to Inbox</a>
+      <a class="btn" href="{{ url_for('logout') }}">Logout</a>
+    </div>
+  </header>
+
+  <main style="max-width:920px;margin:22px auto;padding:0 16px 48px">
+    {% with msgs = get_flashed_messages(with_categories=true) %}
+      {% for cat, m in msgs %}
+        <div class="flash {{ cat }}" style="margin-bottom:14px;padding:12px 14px;border-radius:10px;border:1px solid {% if cat == 'error' %}#fca5a5{% else %}#86efac{% endif %};background:{% if cat == 'error' %}#fef2f2{% else %}#f0fdf4{% endif %};color:{% if cat == 'error' %}#991b1b{% else %}#166534{% endif %}">{{ m }}</div>
+      {% endfor %}
+    {% endwith %}
+
+    {% if not unlocked %}
+      <section style="background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;max-width:480px;margin:28px auto">
+        <h2 style="margin:0 0 8px;font-size:1.25rem">Enter Authentication Code</h2>
+        <p style="margin:0 0 16px;color:#64748b;font-size:0.92rem">
+          Ask the admin for your personal upload authentication code to add your own Gmail, Outlook/Hotmail, or custom domain mailboxes.
+        </p>
+        <form method="post" action="{{ url_for('my_accounts') }}">
+          <input type="hidden" name="action" value="unlock">
+          <input name="auth_code" placeholder="e.g. AEG-7F2A9C" required style="width:100%;padding:11px 12px;border:1px solid #cbd5e1;border-radius:10px;font-size:1rem;margin-bottom:12px">
+          <button class="btn primary" type="submit" style="width:100%;padding:11px">Unlock Account Uploads</button>
+        </form>
+      </section>
+    {% else %}
+      <section style="background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:22px;margin-bottom:20px">
+        <h2 style="margin:0 0 6px;font-size:1.2rem">Import Your Own Emails</h2>
+        <p style="margin:0 0 14px;color:#64748b;font-size:0.88rem">
+          Accounts uploaded here are <strong>private to your mailbox login</strong> and appear directly inside your Inbox.
+        </p>
+        <form method="post" action="{{ url_for('my_accounts') }}">
+          <input type="hidden" name="action" value="import">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:12px">
+            <div>
+              <label style="display:block;font-size:0.8rem;font-weight:600;color:#475569;margin-bottom:4px">Account Type</label>
+              <select name="kind" style="width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:9px">
+                <option value="gmail">Gmail (email|app_password)</option>
+                <option value="outlook">Outlook / Hotmail (OAuth2)</option>
+                <option value="custom">Custom Domain IMAP (email|password|imap_host|993)</option>
+              </select>
+            </div>
+            <div>
+              <label style="display:block;font-size:0.8rem;font-weight:600;color:#475569;margin-bottom:4px">Default Custom IMAP Host (optional)</label>
+              <input name="imap_host" placeholder="e.g. mail.teamaegris.online" style="width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:9px">
+            </div>
+          </div>
+          <label style="display:block;font-size:0.8rem;font-weight:600;color:#475569;margin-bottom:4px">Paste Accounts (one per line)</label>
+          <textarea name="lines" rows="6" placeholder="Gmail: myname@gmail.com|abcd efgh ijkl mnop&#10;Outlook: user@outlook.com|pass|M.C5...|9e5f94bc-...&#10;Custom: inbox@teamaegris.online|YourPass|mail.teamaegris.online|993" style="width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:9px;font-family:monospace;font-size:0.86rem"></textarea>
+          <button class="btn primary" type="submit" style="margin-top:12px;padding:10px 18px">Add My Accounts</button>
+        </form>
+      </section>
+
+      <section style="background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:22px">
+        <h3 style="margin:0 0 12px">My Uploaded Accounts ({{ my_boxes|length }})</h3>
+        {% if my_boxes %}
+          <div style="overflow-x:auto">
+            <table style="width:100%;border-collapse:collapse;font-size:0.9rem">
+              <thead>
+                <tr style="text-align:left;border-bottom:1px solid #e2e8f0;color:#64748b;font-size:0.78rem;text-transform:uppercase">
+                  <th style="padding:9px 8px">Type</th>
+                  <th style="padding:9px 8px">Email</th>
+                  <th style="padding:9px 8px">Host</th>
+                  <th style="padding:9px 8px">Status</th>
+                  <th style="padding:9px 8px"></th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for b in my_boxes %}
+                  <tr style="border-bottom:1px solid #f1f5f9">
+                    <td style="padding:10px 8px"><strong>{{ b['kind']|upper }}</strong></td>
+                    <td style="padding:10px 8px">{{ b['email'] }}</td>
+                    <td style="padding:10px 8px;color:#64748b">{{ b['imap_host'] or 'OAuth2' }}</td>
+                    <td style="padding:10px 8px">{{ b['status'] }}</td>
+                    <td style="padding:10px 8px;text-align:right">
+                      <form method="post" action="{{ url_for('my_accounts_delete', pid=b['id']) }}" style="display:inline">
+                        <button class="btn" type="submit" style="color:#dc2626;border-color:#fecaca;padding:5px 10px;font-size:0.8rem">Delete</button>
+                      </form>
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <p style="color:#64748b;margin:0">No private accounts uploaded yet.</p>
+        {% endif %}
+      </section>
+    {% endif %}
+  </main>
+</body>
+</html>

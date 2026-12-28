@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Admin Login — My Mailbox</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <div class="container">
+    <div class="card login-card">
+      <h1 style="margin:0 0 6px;font-size:22px;">Admin Panel</h1>
+      <p class="subtitle" style="margin:0 0 18px;">Sign in to manage users and your Outlook/Gmail pool.</p>
+      {% with msgs = get_flashed_messages(with_categories=true) %}
+        {% for cat, m in msgs %}
+          <div class="alert {{ cat }}">{{ m }}</div>
+        {% endfor %}
+      {% endwith %}
+      <form method="post" action="{{ url_for('admin_login') }}" style="display:grid;gap:12px;">
+        <div>
+          <label for="username">Admin Username</label>
+          <input id="username" name="username" type="text" required autocomplete="username" />
+        </div>
+        <div>
+          <label for="password">Admin Password</label>
+          <input id="password" name="password" type="password" required autocomplete="current-password" />
+        </div>
+        <button class="btn-cyan" type="submit">Sign In</button>
+      </form>
+      <p style="margin:14px 0 0;font-size:12.5px;text-align:center;">
+        <a href="{{ url_for('login') }}">← Back to Mailbox Login</a>
+      </p>
+    </div>
+  </div>
+</body>
+</html>
